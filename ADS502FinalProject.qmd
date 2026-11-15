@@ -1,0 +1,741 @@
+---
+title: "Detecting Phishing Websites From URL and Webpage Features"
+subtitle: "ADS 502 Final Project, Team 4"
+author: "Asiyah Speight"
+date: today
+
+format:
+  pdf:
+    toc: true
+    number-sections: true
+    geometry:
+      - margin=1in
+    include-in-header:
+      text: |
+        \usepackage{fvextra}
+        \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+    fig-width: 7
+    fig-height: 4
+
+execute:
+  engine: knitr
+  echo: true
+  warning: false
+  message: false
+---
+
+# Packages and Global Settings
+
+All packages used in this project are loaded here. `set.seed()` uses the team's shared seed so that every member works from the identical train/test split and training sample.
+
+```{r setup}
+# ---- Packages ----
+library(readr)      # fast, type-safe CSV import
+library(dplyr)      # data manipulation
+library(tidyr)      # reshaping data for plots and tables
+library(forcats)    # factor reordering for readable plots
+library(ggplot2)    # graphics
+library(scales)     # percent / comma axis labels
+library(patchwork)  # combine several ggplots into one APA figure
+library(caret)      # stratified partitioning, linear-dependency checks
+library(pROC)       # univariate ROC-AUC screening
+library(glmnet)     # penalized (lasso) logistic regression
+library(e1071)      # naiveBayes()
+library(knitr)      # kable() tables in the rendered PDF
+
+# ---- Global settings (camelCase names throughout) ----
+seed <- 42                                        # team-wide seed
+dataPath <- "PhiUSIIL_Phishing_URL_Dataset.csv"   # raw UCI file, same folder as this notebook
+sampleSize <- 30000                               # shared training sample
+
+options(width = 80)                       # wrap printed output inside the page margins
+theme_set(theme_minimal(base_size = 11))  # one look for every figure
+classCols <- c(legitimate = "#4C78A8", phishing = "#E45756")
+```
+
+# Data Import
+
+The PhiUSIIL Phishing URL Dataset (Prasad & Chandra, 2024a) was downloaded from the UCI Machine Learning Repository (dataset #967). Column types are declared explicitly so that integer flags are not mis-read as doubles or characters.
+
+```{r load}
+raw <- read_csv(
+  dataPath,
+  col_types = cols(
+    FILENAME = col_character(), URL = col_character(), Domain = col_character(),
+    TLD = col_character(), Title = col_character(),
+    .default = col_double()           # every remaining column is numeric
+  )
+)
+
+dim(raw)                              # expected: 235,795 rows x 56 columns
+
+# Column types at a glance (5 text columns, 51 numeric including the label)
+raw |>
+  summarise(across(everything(), ~ class(.x)[1])) |>
+  pivot_longer(everything(), names_to = "column", values_to = "type") |>
+  count(type, name = "columns") |>
+  kable(caption = "Column types in the raw file")
+```
+
+# Data Quality Checks
+
+Before any cleaning we verify the properties reported by the dataset's authors (Prasad & Chandra, 2024b): no missing values, unique records, and a roughly balanced target.
+
+```{r quality}
+# 1. Missing values across the whole file
+totalMissing <- sum(is.na(raw))
+totalMissing
+
+# 2. Class balance (label 1 = legitimate, 0 = phishing in the original coding)
+raw |>
+  count(label) |>
+  mutate(share = percent(n / sum(n), accuracy = 0.1)) |>
+  kable(caption = "Class balance in the raw data (1 = legitimate, 0 = phishing)")
+
+# 3. Duplicates at three levels of strictness
+nDupRows <- sum(duplicated(raw))                         # identical full rows
+nDupUrls <- sum(duplicated(raw$URL))                     # same URL appears again
+
+# Do repeated URLs ever carry conflicting labels?
+labelConflicts <- raw |>
+  group_by(URL) |>
+  filter(n() > 1) |>
+  summarise(labels = n_distinct(label), .groups = "drop") |>
+  filter(labels > 1) |>
+  nrow()
+
+# Identical feature vectors once identifier/text columns are removed
+idCols <- c("FILENAME", "URL", "Domain", "Title", "TLD")
+nDupFeatures <- raw |> select(-all_of(idCols)) |> duplicated() |> sum()
+
+tibble(
+  check = c("Fully identical rows",
+            "URLs appearing more than once",
+            "Repeated URLs with conflicting labels",
+            "Identical rows after dropping identifier columns"),
+  count = c(nDupRows, nDupUrls, labelConflicts, nDupFeatures)
+) |>
+  kable(caption = "Duplicate checks")
+```
+
+**Findings.** The file has `r totalMissing` missing values. No two rows are fully identical, but `r nDupUrls` URLs appear twice, always with the same label (`r labelConflicts` conflicts) and slightly different feature values, which contradicts the authors' statement that all records are unique. After identifier columns are removed, `r nDupFeatures` rows (`r percent(nDupFeatures / nrow(raw), accuracy = 0.01)` of the data) duplicate another row. Because they are so few and carry consistent labels, we retain them.
+
+# Cleaning and Target Recoding
+
+- `FILENAME`, `URL`, `Domain`, and `Title` are identifiers or free text with no general signal; UCI explicitly notes that `FILENAME` can be ignored.
+- `TLD` has hundreds of levels; its information is already captured numerically by `TLDLegitimateProb`, so it is dropped rather than one-hot encoded.
+- The target is recoded to a factor with **phishing as the positive class** (second level), because a missed phishing site is the costlier error. Placing `phishing` second means `glm()` and most R classifiers model P(phishing).
+
+```{r clean}
+phish <- raw |>
+  select(-all_of(idCols)) |>
+  mutate(class = factor(if_else(label == 1, "legitimate", "phishing"),
+                        levels = c("legitimate", "phishing"))) |>
+  select(-label)
+
+# Sanity check: the recode must preserve the original counts exactly
+stopifnot(
+  sum(phish$class == "legitimate") == sum(raw$label == 1),
+  sum(phish$class == "phishing")   == sum(raw$label == 0)
+)
+
+predictors <- setdiff(names(phish), "class")
+length(predictors)                    # 50 numeric predictors
+```
+
+## Feature Groups (Table 1 of the report)
+
+Prasad and Chandra (2024b) describe three families of features. We record the grouping explicitly so it can be reused in tables and model interpretation.
+
+```{r feature-groups}
+urlFeatures <- c("URLLength", "DomainLength", "IsDomainIP", "TLDLength",
+                  "NoOfSubDomain", "HasObfuscation", "NoOfObfuscatedChar",
+                  "ObfuscationRatio", "NoOfLettersInURL", "LetterRatioInURL",
+                  "NoOfDegitsInURL", "DegitRatioInURL", "NoOfEqualsInURL",
+                  "NoOfQMarkInURL", "NoOfAmpersandInURL",
+                  "NoOfOtherSpecialCharsInURL", "SpacialCharRatioInURL", "IsHTTPS")
+
+htmlFeatures <- c("LineOfCode", "LargestLineLength", "HasTitle", "HasFavicon",
+                   "Robots", "IsResponsive", "NoOfURLRedirect", "NoOfSelfRedirect",
+                   "HasDescription", "NoOfPopup", "NoOfiFrame",
+                   "HasExternalFormSubmit", "HasSocialNet", "HasSubmitButton",
+                   "HasHiddenFields", "HasPasswordField", "Bank", "Pay", "Crypto",
+                   "HasCopyrightInfo", "NoOfImage", "NoOfCSS", "NoOfJS",
+                   "NoOfSelfRef", "NoOfEmptyRef", "NoOfExternalRef")
+
+derivedFeatures <- c("URLSimilarityIndex", "CharContinuationRate",
+                      "TLDLegitimateProb", "URLCharProb",
+                      "DomainTitleMatchScore", "URLTitleMatchScore")
+
+# Every predictor must belong to exactly one group
+stopifnot(setequal(c(urlFeatures, htmlFeatures, derivedFeatures), predictors),
+          anyDuplicated(c(urlFeatures, htmlFeatures, derivedFeatures)) == 0)
+
+# Two feature sets used by every model: with and without the leakage-prone
+# similarity index (see Investigating Target Leakage below)
+featureSets <- list(
+  all    = predictors,                                   # 50 predictors
+  noUsi  = setdiff(predictors, "URLSimilarityIndex"),    # 49 predictors
+  groups = list(url = urlFeatures, html = htmlFeatures, derived = derivedFeatures)
+)
+
+tibble(
+  group    = c("URL", "HTML", "Derived"),
+  features = c(length(urlFeatures), length(htmlFeatures), length(derivedFeatures)),
+  examples = c("URLLength, NoOfSubDomain, IsHTTPS, NoOfDegitsInURL",
+               "HasTitle, HasPasswordField, HasSocialNet, NoOfExternalRef",
+               "URLSimilarityIndex, TLDLegitimateProb, URLTitleMatchScore")
+) |>
+  kable(caption = "Feature groups (Prasad & Chandra, 2024b)")
+```
+
+# Stratified Train/Test Split
+
+The data are partitioned **before** exploratory analysis so that no modeling decision is informed by the test set. `createDataPartition()` samples within each class, preserving the 57/43 ratio in both partitions.
+
+```{r split}
+set.seed(seed)
+trainIdx <- createDataPartition(phish$class, p = 0.80, list = FALSE)
+train <- phish[ trainIdx, ]
+test  <- phish[-trainIdx, ]
+
+# Shared training sample: every model trains on these same rows (team decision)
+set.seed(seed)
+sampleIdx   <- createDataPartition(train$class, p = sampleSize / nrow(train),
+                                    list = FALSE)
+trainSample <- train[sampleIdx, ]
+
+# Verify sizes and class ratios are preserved across all three sets
+bind_rows(
+  full         = count(phish, class),
+  train        = count(train, class),
+  test         = count(test, class),
+  trainSample = count(trainSample, class),
+  .id = "set"
+) |>
+  group_by(set) |>
+  mutate(share = percent(n / sum(n), accuracy = 0.1), total = sum(n)) |>
+  ungroup() |>
+  pivot_wider(names_from = class, values_from = c(n, share)) |>
+  kable(caption = "Partition sizes and class ratios")
+```
+
+# Exploratory Data Analysis (Training Set Only)
+
+## Univariate Screening: How Separable Is Each Feature?
+
+Each predictor is scored by its univariate ROC-AUC on the training set, i.e., how well it alone ranks phishing above legitimate URLs (0.5 = no signal, 1.0 = perfect separation). This identifies features that dominate the classification and flags possible target leakage.
+
+```{r univariate-auc}
+univariateAuc <- sapply(predictors, function(v) {
+  as.numeric(auc(roc(train$class, train[[v]],
+                     levels = c("legitimate", "phishing"), quiet = TRUE)))
+})
+
+aucTbl <- tibble(feature = names(univariateAuc), auc = univariateAuc) |>
+  mutate(group = case_when(feature %in% urlFeatures  ~ "URL",
+                           feature %in% htmlFeatures ~ "HTML",
+                           TRUE                       ~ "Derived")) |>
+  arrange(desc(auc))
+
+aucTbl |> slice_head(n = 10) |>
+  mutate(auc = round(auc, 4)) |>
+  kable(caption = "Ten most separating single features (training set)")
+
+figAuc <- aucTbl |>
+  slice_head(n = 15) |>
+  ggplot(aes(x = auc, y = fct_reorder(feature, auc), fill = group)) +
+  geom_col() +
+  geom_vline(xintercept = 0.5, linetype = "dashed") +
+  coord_cartesian(xlim = c(0.5, 1)) +
+  labs(x = "Univariate ROC-AUC", y = NULL, fill = "Feature group",
+       title = "Several single features nearly separate the classes")
+figAuc
+
+nAuc95 <- sum(aucTbl$auc > 0.95)   # features that alone exceed AUC 0.95
+```
+
+**Finding.** `URLSimilarityIndex` is the strongest single feature (AUC = `r round(aucTbl$auc[1], 4)`), but it is not the only near-perfect one: `r nAuc95` features exceed an AUC of 0.95 on their own, and all but one are page-size and link-count measures (e.g., `LineOfCode`, `NoOfExternalRef`). Legitimate URLs were sampled from the most popular websites, which tend to be large, content-rich pages, so removing one feature is unlikely to make the task hard. We test this directly in the modeling sections below.
+
+## Investigating Target Leakage: `URLSimilarityIndex`
+
+The URL Similarity Index compares a URL with the Open PageRank top-10-million list, the same list the legitimate URLs were sampled from (Prasad & Chandra, 2024b). If it encodes how the legitimate class was collected, a trivial rule should classify almost perfectly.
+
+```{r leakage}
+# Share of each class with the maximum score of 100
+usiTbl <- train |>
+  group_by(class) |>
+  summarise(n = n(),
+            usi100   = mean(URLSimilarityIndex == 100),
+            https     = mean(IsHTTPS == 1),
+            .groups = "drop") |>
+  mutate(across(c(usi100, https), ~ percent(.x, accuracy = 0.01)))
+kable(usiTbl, caption = "Share of URLs with USI = 100 and with HTTPS, by class")
+
+# A one-line "model": call a URL phishing whenever its USI is below 100
+rulePred     <- if_else(train$URLSimilarityIndex < 100, "phishing", "legitimate")
+ruleAccuracy <- mean(rulePred == train$class)
+percent(ruleAccuracy, accuracy = 0.01)
+
+figUsi <- ggplot(train, aes(x = URLSimilarityIndex, fill = class)) +
+  geom_histogram(binwidth = 2, position = "identity", alpha = 0.7, boundary = 0) +
+  scale_fill_manual(values = classCols) +
+  scale_y_continuous(labels = comma) +
+  labs(x = "URL Similarity Index", y = "Number of URLs", fill = NULL,
+       title = "Every legitimate URL has a similarity index of exactly 100")
+figUsi
+```
+
+**Finding.** The single rule "USI \< 100 means phishing" is `r percent(ruleAccuracy, accuracy = 0.01)` accurate on the training set, without any model. Because this reflects the sampling design rather than a property a new URL would show, every model is trained **with and without** `URLSimilarityIndex`, using the two feature sets defined in the Feature Groups section.
+
+## Binary Page Features by Class
+
+```{r binary-features}
+binaryVars <- c("HasSocialNet", "HasCopyrightInfo", "HasDescription",
+                 "IsHTTPS", "HasSubmitButton", "IsResponsive",
+                 "HasFavicon", "HasPasswordField")
+
+figBinary <- train |>
+  select(class, all_of(binaryVars)) |>
+  pivot_longer(-class, names_to = "feature", values_to = "present") |>
+  group_by(feature, class) |>
+  summarise(share = mean(present == 1), .groups = "drop") |>
+  ggplot(aes(x = share, y = fct_reorder(feature, share), fill = class)) +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = classCols) +
+  scale_x_continuous(labels = percent) +
+  labs(x = "Share of URLs with the feature present", y = NULL, fill = NULL,
+       title = "Legitimate pages carry trust signals that phishing pages lack")
+figBinary
+```
+
+## Skewed Count Features and Outliers
+
+```{r skew}
+countVars <- c("LineOfCode", "NoOfExternalRef", "NoOfImage", "NoOfJS",
+                "NoOfCSS", "URLLength")
+
+# Skewness (moment estimator) and IQR-rule outlier share per variable
+skew <- function(x) mean((x - mean(x))^3) / sd(x)^3
+train |>
+  select(all_of(countVars)) |>
+  pivot_longer(everything(), names_to = "feature") |>
+  group_by(feature) |>
+  summarise(median   = median(value),
+            max      = max(value),
+            skewness = round(skew(value), 1),
+            outliers = percent(mean(value > quantile(value, .75) + 1.5 * IQR(value) |
+                                    value < quantile(value, .25) - 1.5 * IQR(value)),
+                               accuracy = 0.1),
+            .groups = "drop") |>
+  kable(caption = "Distribution of selected count features (training set)")
+
+# log10(x + 1) makes the long right tails visible
+figCounts <- train |>
+  select(class, all_of(countVars)) |>
+  pivot_longer(-class, names_to = "feature") |>
+  ggplot(aes(x = class, y = value + 1, fill = class)) +
+  geom_boxplot(outlier.alpha = 0.05, show.legend = FALSE) +
+  scale_y_log10(labels = comma) +
+  scale_fill_manual(values = classCols) +
+  facet_wrap(~ feature, scales = "free_y", nrow = 2) +
+  labs(x = NULL, y = "Value + 1 (log scale)",
+       title = "Legitimate pages are far larger and link out far more")
+figCounts
+```
+
+**Decision.** The extreme values are genuine (large, content-rich legitimate pages), not recording errors, so they are retained. Models sensitive to scale (logistic regression, k-NN, neural network) standardize predictors using training-sample statistics; naïve Bayes uses a log transform (see the Naïve Bayes section).
+
+## Redundant and Linearly Dependent Predictors
+
+Highly correlated predictors inflate coefficient variance in logistic regression and distort distance in k-NN.
+
+```{r correlation}
+corMat <- cor(train[, predictors])
+
+# Pairs with |r| > 0.90 (upper triangle only, to list each pair once)
+highCor <- which(abs(corMat) > 0.90 & upper.tri(corMat), arr.ind = TRUE)
+tibble(feature1 = rownames(corMat)[highCor[, 1]],
+       feature2 = colnames(corMat)[highCor[, 2]],
+       r         = round(corMat[highCor], 3)) |>
+  arrange(desc(abs(r))) |>
+  kable(caption = "Predictor pairs with |r| > 0.90 (training set)")
+
+# Exact linear combinations (e.g., a length equal to the sum of its parts)
+linCombos <- findLinearCombos(as.matrix(train[, predictors]))
+length(linCombos$linearCombos)       # number of exact dependencies found
+```
+
+**Finding.** No predictors are exact linear combinations of others, so none must be removed for the models to be estimable. Two pairs are nearly redundant (\|r\| \> 0.95): the two title-match scores, and `URLLength` with `NoOfLettersInURL`. They are retained because tree-based models are unaffected and the penalized logistic regression below handles correlated predictors.
+
+# Shared Evaluation Function
+
+Every model in the project is scored with this one function so that the comparison table is computed identically for all seven classifiers. The positive class is **phishing**, and the function takes predicted **probabilities** of phishing so that ROC-AUC can be computed.
+
+```{r evaluate-function}
+# evaluate.R — Shared model-evaluation function (Team 4 Final Project)
+
+# Every model in the project is scored with this ONE function so that the
+# comparison table in the Results section is computed identically for all
+# seven classifiers.
+#
+# Conventions (agreed by the team):
+#   * The POSITIVE class is "phishing". Sensitivity = share of phishing URLs
+#     caught; precision = share of URLs flagged as phishing that really are.
+#   * Inputs are predicted PROBABILITIES of phishing, not hard labels, so that
+#     ROC-AUC can be computed. Class labels are derived with a 0.5 cut-off.
+#
+# Usage (in any model section of this notebook):
+#   probs <- predict(fit, newdata = test, type = "prob")[, "phishing"]
+#   evaluate(test$class, probs, model = "C5.0")
+#
+# Required packages: dplyr (tibble output) and pROC (ROC-AUC). They are loaded
+# in the first chunk of the notebook, as the assignment requires.
+# =============================================================================
+
+#' Score one model on the held-out test set
+#'
+#' @param truth     factor of true classes with levels c("legitimate", "phishing")
+#' @param prob      numeric vector, predicted probability that each URL is phishing
+#' @param model     character label for the comparison table
+#' @param threshold probability cut-off for predicting "phishing" (default 0.5)
+#' @return a one-row tibble: model, confusion counts and all evaluation metrics
+evaluate <- function(truth, prob, model, threshold = 0.5) {
+
+  # --- Input checks: fail loudly rather than return a silently wrong row ----
+  stopifnot(
+    is.factor(truth),
+    identical(levels(truth), c("legitimate", "phishing")),
+    is.numeric(prob), length(prob) == length(truth),
+    all(prob >= 0 & prob <= 1, na.rm = TRUE)
+  )
+
+  # --- Hard predictions from probabilities ----------------------------------
+  pred <- factor(ifelse(prob >= threshold, "phishing", "legitimate"),
+                 levels = levels(truth))
+
+  # --- Confusion-matrix cells (positive class = phishing) -------------------
+  tp <- sum(pred == "phishing"   & truth == "phishing")
+  tn <- sum(pred == "legitimate" & truth == "legitimate")
+  fp <- sum(pred == "phishing"   & truth == "legitimate")
+  fn <- sum(pred == "legitimate" & truth == "phishing")
+
+  # --- Metrics (Larose & Larose, 2019, ch. 7 definitions) -------------------
+  accuracy    <- (tp + tn) / (tp + tn + fp + fn)
+  sensitivity <- tp / (tp + fn)            # recall: phishing caught
+  specificity <- tn / (tn + fp)            # legitimate correctly passed
+  precision   <- tp / (tp + fp)            # flagged URLs that are phishing
+
+  # F-beta: beta > 1 weights recall (sensitivity) more, beta < 1 weights precision
+  fBeta <- function(beta) {
+    (1 + beta^2) * precision * sensitivity / (beta^2 * precision + sensitivity)
+  }
+
+  # ROC-AUC from the probabilities (threshold-free measure of ranking quality)
+  auc <- as.numeric(pROC::auc(pROC::roc(response  = truth,
+                                        predictor = prob,
+                                        levels    = c("legitimate", "phishing"),
+                                        direction = "<",
+                                        quiet     = TRUE)))
+
+  dplyr::tibble(
+    model       = model,
+    TP = tp, FP = fp, TN = tn, FN = fn,
+    accuracy    = accuracy,
+    errorRate  = 1 - accuracy,
+    sensitivity = sensitivity,
+    specificity = specificity,
+    precision   = precision,
+    F1          = fBeta(1),
+    F2          = fBeta(2),
+    F0.5        = fBeta(0.5),
+    rocAuc     = auc
+  )
+}
+```
+
+# Modeling Setup
+
+All models train on the shared stratified sample of `r format(nrow(trainSample), big.mark = ",")` records and are evaluated on the full held-out test set of `r format(nrow(test), big.mark = ",")` URLs. Each model is fit twice: with all 50 predictors and without `URLSimilarityIndex`.
+
+# Logistic Regression
+
+## Preprocessing
+
+Predictors are standardized (mean 0, SD 1) using statistics from the **training sample only**, then the same transformation is applied to the test set. This prevents test-set information from leaking into training and puts coefficients on a common per-standard-deviation scale.
+
+```{r lr-preprocess}
+scaler <- preProcess(trainSample[, featureSets$all], method = c("center", "scale"))
+
+trainStd <- predict(scaler, trainSample)   # `class` column passes through unchanged
+testStd  <- predict(scaler, test)
+
+# Check: training means ~0 and SDs ~1 after scaling
+summary(round(colMeans(trainStd[, featureSets$all]), 10))
+summary(apply(trainStd[, featureSets$all], 2, sd))
+```
+
+## Diagnosing Complete Separation in Ordinary Logistic Regression
+
+Maximum-likelihood logistic regression (`glm`) assumes the classes overlap. When a combination of predictors separates them perfectly, the likelihood keeps increasing as coefficients grow without bound, so the estimates and their standard errors become meaningless (Hosmer et al., 2013).
+
+```{r lr-glm}
+# withCallingHandlers() records glm's warnings instead of hiding them
+glmWarnings <- character()
+glmFit <- withCallingHandlers(
+  glm(class ~ ., data = trainStd[, c(featureSets$noUsi, "class")],
+      family = binomial),
+  warning = function(w) {
+    glmWarnings <<- c(glmWarnings, conditionMessage(w))
+    invokeRestart("muffleWarning")
+  }
+)
+
+unique(glmWarnings)   # non-convergence and fitted probabilities of 0 or 1
+
+# Largest coefficients: a 1-SD change multiplying the odds by e^300 is not
+# plausible, and standard errors ~100x the estimate signal separation
+coefGlm <- coef(summary(glmFit))
+coefGlm[order(-abs(coefGlm[, "Estimate"]))[1:5], c("Estimate", "Std. Error")] |>
+  signif(3) |>
+  kable(caption = "Five largest glm coefficients (model without URLSimilarityIndex)")
+```
+
+**Diagnosis.** Even without `URLSimilarityIndex`, `glm` fails to converge and produces fitted probabilities of exactly 0 or 1. On the standardized scale, the largest coefficient is `r round(max(abs(coefGlm[, "Estimate"])))` log-odds per standard deviation, and the median ratio of standard error to estimate is `r round(median(abs(coefGlm[-1, "Std. Error"] / coefGlm[-1, "Estimate"])))`, so no coefficient is statistically distinguishable from zero even though the model classifies almost perfectly. These are the classic symptoms of complete separation: the unpenalized model cannot be interpreted.
+
+## Penalized (Lasso) Logistic Regression
+
+The lasso adds a penalty $\lambda \sum_j |\beta_j|$ to the negative log-likelihood. The penalty keeps coefficients finite under separation and shrinks uninformative or redundant predictors exactly to zero, which also addresses the correlated pairs found in the EDA (Hastie et al., 2009). The penalty $\lambda$ is chosen by 10-fold cross-validation on the training sample; following the one-standard-error rule, we use the largest $\lambda$ whose cross-validated deviance is within one standard error of the minimum, favoring the simpler model.
+
+```{r lr-fit}
+fitLasso <- function(features) {
+  x <- as.matrix(trainStd[, features])
+  y <- trainStd$class                          # "phishing" is the modeled level
+  set.seed(seed)                                # reproducible CV fold assignment
+  cv.glmnet(x, y, family = "binomial", alpha = 1, nfolds = 10,
+            type.measure = "deviance", standardize = FALSE)  # already standardized
+}
+
+timeLrAll <- system.time(lrAll <- fitLasso(featureSets$all))["elapsed"]
+timeLrNou <- system.time(lrNou <- fitLasso(featureSets$noUsi))["elapsed"]
+
+# Predicted probability of phishing on the test set
+probLrAll <- as.numeric(predict(lrAll, as.matrix(testStd[, featureSets$all]),
+                                  s = "lambda.1se", type = "response"))
+probLrNou <- as.numeric(predict(lrNou, as.matrix(testStd[, featureSets$noUsi]),
+                                  s = "lambda.1se", type = "response"))
+```
+
+```{r lr-cv-plot, fig.height=3.5}
+# Cross-validation curve for the model without URLSimilarityIndex
+plot(lrNou)
+title("Lasso cross-validation (without URLSimilarityIndex)", line = 2.5, cex.main = 0.9)
+```
+
+## Interpreting the Coefficients
+
+Because predictors are standardized, $e^{\beta}$ is the multiplicative change in the odds of phishing for a one-standard-deviation increase in that predictor, holding the others constant.
+
+```{r lr-coef}
+lassoCoefs <- function(cv_model) {
+  b <- coef(cv_model, s = "lambda.1se")
+  tibble(feature = rownames(b), beta = as.numeric(b)) |>
+    filter(feature != "(Intercept)", beta != 0) |>
+    mutate(oddsRatio = exp(beta)) |>
+    arrange(desc(abs(beta)))
+}
+
+coefsNou <- lassoCoefs(lrNou)
+coefsAll <- lassoCoefs(lrAll)
+
+c(withUsi = nrow(coefsAll), withoutUsi = nrow(coefsNou))   # predictors retained
+
+coefsNou |>
+  slice_head(n = 10) |>
+  mutate(across(c(beta, oddsRatio), ~ round(.x, 3))) |>
+  kable(caption = paste("Ten largest lasso coefficients, model without",
+                        "URLSimilarityIndex (per-SD scale)"))
+
+figCoef <- coefsNou |>
+  slice_head(n = 12) |>
+  ggplot(aes(x = beta, y = reorder(feature, beta), fill = beta > 0)) +
+  geom_col(show.legend = FALSE) +
+  geom_vline(xintercept = 0) +
+  scale_fill_manual(values = c(`TRUE` = "#E45756", `FALSE` = "#4C78A8")) +
+  labs(x = "Lasso coefficient (log-odds of phishing per 1 SD)", y = NULL,
+       title = "Strongest predictors in the lasso logistic regression",
+       subtitle = "Red raises the odds of phishing; blue lowers them")
+figCoef
+```
+
+# Naïve Bayes
+
+## Model and Assumptions
+
+Naïve Bayes applies Bayes' theorem under the assumption that predictors are conditionally independent given the class:
+
+$$
+P(\text{phishing} \mid x_1,\dots,x_p) \propto P(\text{phishing}) \prod_{j=1}^{p} P(x_j \mid \text{phishing})
+$$
+
+`e1071::naiveBayes()` models each numeric predictor as normally distributed within each class. The EDA showed that the count features are extremely right-skewed (skewness up to several hundred), which violates that assumption. We therefore compare the untransformed model with one that applies log(1 + x) to every non-negative predictor before fitting. The independence assumption is also violated by the correlated pairs found in the EDA; naïve Bayes is known to classify well despite this, although its probability estimates become overconfident.
+
+```{r nb-transform}
+# log1p() is defined for x >= 0; confirm every predictor is non-negative
+stopifnot(all(sapply(trainSample[, featureSets$all], min) >= 0))
+
+logTransform <- function(df, features) {
+  df |> mutate(across(all_of(features), log1p))
+}
+
+trainLog <- logTransform(trainSample, featureSets$all)
+testLog  <- logTransform(test,         featureSets$all)
+```
+
+## Fitting
+
+```{r nb-fit}
+fitNb <- function(data, features) {
+  naiveBayes(x = data[, features], y = data$class)
+}
+
+timeNbRaw <- system.time(
+  nbRaw <- fitNb(trainSample, featureSets$all))["elapsed"]
+timeNbAll <- system.time(
+  nbAll <- fitNb(trainLog, featureSets$all))["elapsed"]
+timeNbNou <- system.time(
+  nbNou <- fitNb(trainLog, featureSets$noUsi))["elapsed"]
+
+# type = "raw" returns class probabilities; keep P(phishing)
+pPhish <- function(model, data, features) {
+  predict(model, data[, features], type = "raw")[, "phishing"]
+}
+probNbRaw <- pPhish(nbRaw, test,     featureSets$all)
+probNbAll <- pPhish(nbAll, testLog, featureSets$all)
+probNbNou <- pPhish(nbNou, testLog, featureSets$noUsi)
+```
+
+## Which Features Separate the Classes Most?
+
+The fitted naïve Bayes model stores each predictor's class-conditional mean and SD. The standardized mean difference between classes shows which predictors carry the most weight in the model.
+
+```{r nb-features}
+nbSeparation <- sapply(featureSets$noUsi, function(v) {
+  m <- nbNou$tables[[v]]                       # rows: classes; cols: mean, sd
+  unname((m["phishing", 1] - m["legitimate", 1]) / sqrt(mean(m[, 2]^2)))
+})
+
+tibble(feature = names(nbSeparation), stdMeanDiff = nbSeparation) |>
+  arrange(desc(abs(stdMeanDiff))) |>
+  slice_head(n = 8) |>
+  mutate(stdMeanDiff = round(stdMeanDiff, 2)) |>
+  kable(caption = paste("Largest class differences, log-transformed naive Bayes",
+                        "(negative = higher for legitimate)"))
+```
+
+## Test-Set Evaluation: Logistic Regression and Naïve Bayes
+
+```{r evaluate}
+resultsLrNb <- bind_rows(
+  evaluate(test$class, probLrAll, "Logistic regression (lasso), all features"),
+  evaluate(test$class, probLrNou, "Logistic regression (lasso), without USI"),
+  evaluate(test$class, probNbRaw, "Naive Bayes, untransformed, all features"),
+  evaluate(test$class, probNbAll, "Naive Bayes, log-transformed, all features"),
+  evaluate(test$class, probNbNou, "Naive Bayes, log-transformed, without USI")
+) |>
+  mutate(trainSeconds = c(timeLrAll, timeLrNou,
+                           timeNbRaw, timeNbAll, timeNbNou))
+
+resultsLrNb |>
+  select(Model = model, Acc = accuracy, Sens = sensitivity, Spec = specificity,
+         Prec = precision, F1, AUC = rocAuc) |>
+  mutate(across(where(is.numeric), ~ round(.x, 4))) |>
+  kable(caption = paste("Test-set performance (n = 47,159; positive class = phishing).",
+                        "Acc = accuracy; Sens = sensitivity; Spec = specificity;",
+                        "Prec = precision."))
+
+# Confusion counts: what kinds of errors does each model make?
+resultsLrNb |>
+  select(model, TP, FN, FP, TN) |>
+  kable(caption = paste("Confusion-matrix counts",
+                        "(FN = phishing missed, FP = legitimate flagged)"))
+```
+
+```{r roc, fig.height=4.5}
+rocDf <- bind_rows(
+  tibble(model = "LR lasso, all",         truth = test$class, prob = probLrAll),
+  tibble(model = "LR lasso, without USI", truth = test$class, prob = probLrNou),
+  tibble(model = "NB log, all",           truth = test$class, prob = probNbAll),
+  tibble(model = "NB log, without USI",   truth = test$class, prob = probNbNou),
+  tibble(model = "NB untransformed",      truth = test$class, prob = probNbRaw)
+) |>
+  group_by(model) |>
+  group_modify(~ {
+    r <- roc(.x$truth, .x$prob, levels = c("legitimate", "phishing"),
+             direction = "<", quiet = TRUE)
+    tibble(fpr = 1 - r$specificities, tpr = r$sensitivities)
+  }) |>
+  ungroup()
+
+figRoc <- ggplot(rocDf, aes(fpr, tpr, colour = model)) +
+  geom_line(linewidth = 0.8) +
+  geom_abline(linetype = "dashed", colour = "grey60") +
+  coord_cartesian(xlim = c(0, 0.05), ylim = c(0.90, 1)) +  # zoom: curves hug the corner
+  scale_x_continuous(labels = percent) +
+  scale_y_continuous(labels = percent) +
+  labs(x = "False positive rate (legitimate flagged)",
+       y = "True positive rate (phishing caught)", colour = NULL,
+       title = "ROC curves, zoomed to the top-left corner",
+       subtitle = "Axes show only 0-5% false positives and 90-100% true positives") +
+  theme(legend.position = "right")
+figRoc
+```
+
+### Summary of Findings
+
+```{r findings}
+acc <- resultsLrNb$accuracy                 # rows in the order fitted above
+dropLr <- (acc[1] - acc[2]) * 100            # percentage points lost without USI
+dropNb <- (acc[4] - acc[5]) * 100
+```
+
+- **Logistic regression.** Ordinary `glm` suffers complete separation, so a lasso-penalized model was used. It reached `r percent(acc[1], accuracy = 0.01)` accuracy with all features and `r percent(acc[2], accuracy = 0.01)` without `URLSimilarityIndex`, keeping `r nrow(coefsNou)` of 49 predictors in the latter.
+- **Naïve Bayes.** The log transform raised accuracy from `r percent(acc[3], accuracy = 0.01)` (untransformed) to `r percent(acc[4], accuracy = 0.01)`, confirming that the Gaussian assumption matters on skewed counts. Without `URLSimilarityIndex` it reached `r percent(acc[5], accuracy = 0.01)`.
+- **Leakage.** Removing `URLSimilarityIndex` lowered accuracy by only `r round(dropLr, 2)` percentage points for logistic regression and `r round(dropNb, 2)` for naïve Bayes. This is consistent with the EDA: page-size and link-count features separate the classes almost as well on their own, so the near-perfect accuracy reflects how the two classes were collected, not only one leaky feature.
+- **Error types.** Both models almost never flag a legitimate URL; their errors are mostly missed phishing URLs (false negatives), which matters most for the recommendation in the Discussion.
+
+# C5.0, CART, and k-Nearest Neighbors (Robert)
+
+*Robert's code and write-up go here.*
+
+# Random Forest and Neural Network (Elbron)
+
+*Elbron's code and write-up go here.*
+
+# Model Comparison
+
+*All seven models' results are combined here into the final comparison table and ROC figure.*
+
+# References
+
+Hastie, T., Tibshirani, R., & Friedman, J. (2009). *The elements of statistical learning* (2nd ed.). Springer.
+
+Hosmer, D. W., Lemeshow, S., & Sturdivant, R. X. (2013). *Applied logistic regression* (3rd ed.). Wiley.
+
+Prasad, A., & Chandra, S. (2024a). *PhiUSIIL phishing URL (website)* \[Data set\]. UCI Machine Learning Repository. https://archive.ics.uci.edu/dataset/967
+
+Prasad, A., & Chandra, S. (2024b). PhiUSIIL: A diverse security profile empowered phishing URL detection framework based on similarity index and incremental learning. *Computers & Security, 136*, Article 103545. https://doi.org/10.1016/j.cose.2023.103545
+
+# Session Information
+
+```{r session}
+# R version and the version of every package used (cleaner than sessionInfo())
+pkgs <- c("readr", "dplyr", "tidyr", "forcats", "ggplot2", "scales", "patchwork",
+          "caret", "pROC", "glmnet", "e1071", "knitr")
+
+cat(R.version.string, "\n")
+data.frame(Package = pkgs,
+           Version = sapply(pkgs, function(p) as.character(packageVersion(p))),
+           row.names = NULL) |>
+  kable(caption = "Package versions used in this analysis")
+```
