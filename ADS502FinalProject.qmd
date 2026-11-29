@@ -14,7 +14,7 @@ format:
       text: |
         \usepackage{fvextra}
         \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
-    fig-width: 7
+    fig-width: 13
     fig-height: 4
 
 execute:
@@ -42,6 +42,9 @@ library(pROC)       # univariate ROC-AUC screening
 library(glmnet)     # penalized (lasso) logistic regression
 library(e1071)      # naiveBayes()
 library(knitr)      # kable() tables in the rendered PDF
+library(nnet)       # to run the neural network model
+library(NeuralNetTools)
+library(randomForest)
 
 # ---- Global settings (camelCase names throughout) ----
 seed <- 42                                        # team-wide seed
@@ -708,9 +711,195 @@ dropNb <- (acc[4] - acc[5]) * 100
 
 *Robert's code and write-up go here.*
 
-# Random Forest and Neural Network (Elbron)
+# Random Forest and Neural Network
 
-*Elbron's code and write-up go here.*
+# Random Forest
+
+## Model and Setup
+
+```{r rf-fit}
+# Use unstandardized features since model is not changed by the scaling nor monotonic transformations
+fitRf <- function(features) {
+  set.seed(seed)  # Ensure reproducibility
+  randomForest(
+    x          = trainSample[, features],
+    y          = trainSample$class,
+    ntree      = 500,
+    importance = TRUE
+  )
+}
+
+timeRfAll <- system.time(rfAll <- fitRf(featureSets$all))["elapsed"]
+timeRfNou <- system.time(rfNou <- fitRf(featureSets$noUsi))["elapsed"]
+
+# Predicted probability of phishing on the test set
+probRfAll <- predict(rfAll, newdata = test[, featureSets$all], type = "prob")[, "phishing"]
+probRfNou <- predict(rfNou, newdata = test[, featureSets$noUsi], type = "prob")[, "phishing"]
+
+```
+
+## Variable Importance
+
+In order to see which predictors drive the ensemble when URLSimilarityIndex is removed, we use type 1, mean decrease in accuracy.
+
+```{r}
+impNou <- importance(rfNou, type = 1) |>
+  as.data.frame() |>
+  tibble::rownames_to_column("feature") |>
+  rename(meanDecreaseAcc = MeanDecreaseAccuracy) |>
+  arrange(desc(meanDecreaseAcc))
+
+impNou |>
+  slice_head(n = 10) |>
+  mutate(meanDecreaseAcc = round(meanDecreaseAcc, 2)) |>
+  kable(caption = "Top 10 predictors by permutation importance (Random Forest without USI)")
+
+figRfImp <- impNou |>
+  slice_head(n = 12) |>
+  ggplot(aes(x = meanDecreaseAcc, y = fct_reorder(feature, meanDecreaseAcc))) +
+  geom_col(fill = "#4C78A8") +
+  labs(x = "Mean Decrease in Accuracy", y = NULL,
+       title = "Strongest predictors in the Random Forest (without USI)")
+figRfImp
+```
+
+## Test-Set Evaluation & Confusion Matrix
+
+```{r}
+resultsRf <- bind_rows(
+  evaluate(test$class, probRfAll, "Random Forest, all features"),
+  evaluate(test$class, probRfNou, "Random Forest, without USI")
+) |>
+  mutate(trainSeconds = c(timeRfAll, timeRfNou))
+
+resultsRf |>
+  select(Model = model, Acc = accuracy, Sens = sensitivity, Spec = specificity,
+         Prec = precision, F1, AUC = rocAuc) |>
+  mutate(across(where(is.numeric), ~ round(.x, 4))) |>
+  kable(caption = paste("Random Forest test-set performance", "(n = 47,159; positive class = phishing)."))
+
+resultsRf |>
+  select(model, TP, FN, FP, TN) |>
+  kable(caption = paste("Random Forest confusion-matrix counts", "(FN = phishing missed, FP = legitimate flagged)"))
+```
+
+## ROC Curve
+
+```{r}
+rocRf <- bind_rows(
+  tibble(model = "RF, all", truth = test$class, prob = probRfAll), tibble(model = "RF, without USI", truth = test$class, prob = probRfNou)
+) |>
+  group_by(model) |>
+  group_modify(~ {
+    r <- roc(.x$truth, .x$prob, levels = c("legitimate", "phishing"), direction = "<", quiet = TRUE)
+    tibble(fpr = 1 - r$specificities, tpr = r$sensitivities)
+  }) |>
+  ungroup()
+
+rocDf <- bind_rows(rocDf, rocRf)
+rocDf
+```
+
+# Neural Network
+
+A neural network was used to capture nonlinear relationships between the predictors and the target variable. We train 2 neural networks, one inclusive of the URLSimilarityIndex and the other excluding URLSimilarityIndex.
+
+## Training on Both Predictors
+
+```{r nn-fit}
+set.seed(seed)
+
+# Train on all 50 predictors, including URLSimilarityIndex
+timeNnAll <- system.time({
+  nnAll <- nnet(class ~ ., data = trainStd[, c(featureSets$all, "class")],
+                size = 10, maxit = 100, trace = FALSE)
+})["elapsed"]
+
+# Train on 49 predictors, excluding URLSimilarityIndex
+set.seed(seed)
+timeNnNou <- system.time({
+  nnNou <- nnet(class ~ ., data = trainStd[, c(featureSets$noUsi, "class")],
+                size = 10, maxit = 100, trace = FALSE)
+})["elapsed"]
+```
+
+## Reveal the architecture
+
+```{r, fig.height=15.5}
+plotnet(nnAll)
+```
+
+```{r, fig.height=15.5}
+plotnet(nnNou)
+```
+
+## Test-set evaluation
+
+```{r}
+# Predict on all 50 features from the standardized test set
+probNnAll <- as.numeric(predict(nnAll, newdata = testStd[, featureSets$all],
+                                type = "raw"))
+
+# Predict on the 49 features from the standardized test set without USI
+probNnNou <- as.numeric(predict(nnNou, newdata = testStd[, featureSets$noUsi],
+                                type = "raw"))
+
+resultsNn <- bind_rows(
+  evaluate(test$class, probNnAll, "Neural network, all features"),
+  evaluate(test$class, probNnNou, "Neural network, without USI")
+) |>
+  mutate(trainSeconds = c(timeNnAll, timeNnNou))
+
+## Confusion Matrix
+resultsNn |>
+  select(model, TP, FN, FP, TN) |>
+  kable(caption = paste("Neural network confusion-matrix counts", 
+                        "(FN = phishing missed, FP = legitimate flagged)"))
+
+# Display Evaluation
+resultsNn |>
+  select(Model = model, Acc = accuracy, Sens = sensitivity, Spec = specificity,
+         Prec = precision, F1, AUC = rocAuc) |>
+  mutate(across(where(is.numeric), ~ round(.x, 4))) |>
+  kable(caption = paste("Neural network test-set performance",
+                        "(n = 47,159; positive class = phishing)"))
+```
+
+## ROC-Curve
+
+```{r roc-nn, fig.height = 4.5}
+# Add NN predictions to rocDf
+rocNn <- bind_rows(
+  tibble(model = "NN, all",         truth = test$class, prob = probNnAll),
+  tibble(model = "NN, without USI", truth = test$class, prob = probNnNou)
+) |>
+  group_by(model) |>
+  group_modify(~ {
+    r <- roc(.x$truth, .x$prob,
+             levels = c("legitimate", "phishing"),
+             direction = "<", quiet = TRUE)
+    tibble(fpr = 1 - r$specificities,
+           tpr = r$sensitivities)
+  }) |>
+  ungroup()
+
+rocDf <- bind_rows(rocDf, rocNn)
+
+# Rebuild figRoc with all models
+figRoc <- ggplot(rocDf, aes(fpr, tpr, colour = model)) +
+  geom_line(linewidth = 0.8) +
+  geom_abline(linetype = "dashed", colour = "grey60") +
+  coord_cartesian(xlim = c(0, 0.02), ylim = c(0.90, 1)) +
+  scale_x_continuous(labels = percent) +
+  scale_y_continuous(labels = percent) +
+  labs(x = "False positive rate (legitimate flagged)",
+       y = "True positive rate (phishing caught)", colour = NULL,
+       title = "ROC curves, zoomed to the top-left corner",
+       subtitle = "Axes show only 0-2% false positives and 90-100% true positives") +
+  theme(legend.position = "right")
+
+figRoc
+```
 
 # Model Comparison
 
