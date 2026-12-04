@@ -14,7 +14,7 @@ format:
       text: |
         \usepackage{fvextra}
         \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
-    fig-width: 13
+    fig-width: 7
     fig-height: 4
 
 execute:
@@ -760,8 +760,31 @@ figRfImp <- impNou |>
   geom_col(fill = "#4C78A8") +
   labs(x = "Mean Decrease in Accuracy", y = NULL,
        title = "Strongest predictors in the Random Forest (without USI)")
-figRfImp
+figRfImp  
 ```
+
+```{r}
+impAll <- importance(rfAll, type = 1) |>
+  as.data.frame() |>
+  tibble::rownames_to_column("feature") |>
+  rename(meanDecreaseAcc = MeanDecreaseAccuracy) |>
+  arrange(desc(meanDecreaseAcc))
+
+impAll |>
+  slice_head(n = 10) |>
+  mutate(meanDecreaseAcc = round(meanDecreaseAcc, 2)) |>
+  kable(caption = "Top 10 predictors by permutation importance (Random Forest without USI)")
+
+figRfImp <- impAll |>
+  slice_head(n = 12) |>
+  ggplot(aes(x = meanDecreaseAcc, y = fct_reorder(feature, meanDecreaseAcc))) +
+  geom_col(fill = "#4C78A8") +
+  labs(x = "Mean Decrease in Accuracy", y = NULL,
+       title = "Strongest predictors in the Random Forest (without USI)")
+figRfImp  
+```
+
+Based on the two horizontal bar plots, we can observe a noticeable difference in the importance of the predictors when training the Random Forest with and without URLSimilarityIndex (USI). When USI is included, it has the highest mean decrease in accuracy score of 58.52, while the remaining predictors have relatively lower importance scores. This suggests that the model relies heavily on USI to distinguish between phishing and legitimate websites. However, when USI is removed, the remaining predictors generally have higher mean decrease in accuracy scores, suggesting that the Random Forest relies more heavily on these predictors to make its predictions. These results are consistent with our earlier exploratory analysis, which demonstrated the strong predictive ability of USI. Further evaluation of the models' reliance on USI and their performance without this feature will be considered in the model comparison phase.
 
 ## Test-Set Evaluation & Confusion Matrix
 
