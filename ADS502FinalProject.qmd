@@ -14,7 +14,7 @@ format:
       text: |
         \usepackage{fvextra}
         \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
-    fig-width: 7
+    fig-width: 12
     fig-height: 4
 
 execute:
@@ -784,7 +784,7 @@ figRfImp <- impAll |>
 figRfImp  
 ```
 
-Based on the two horizontal bar plots, we can observe a noticeable difference in the importance of the predictors when training the Random Forest with and without URLSimilarityIndex (USI). When USI is included, it has the highest mean decrease in accuracy score of 58.52, while the remaining predictors have relatively lower importance scores. This suggests that the model relies heavily on USI to distinguish between phishing and legitimate websites. However, when USI is removed, the remaining predictors generally have higher mean decrease in accuracy scores, suggesting that the Random Forest relies more heavily on these predictors to make its predictions. These results are consistent with our earlier exploratory analysis, which demonstrated the strong predictive ability of USI. Further evaluation of the models' reliance on USI and their performance without this feature will be considered in the model comparison phase.
+Based on the two horizontal bar plots, we can observe a noticeable difference in the importance of the predictors when training the Random Forest with and without URLSimilarityIndex (USI). When USI is included, it has the highest mean decrease in accuracy score of 58.52, while the remaining predictors have relatively lower importance scores. This suggests that the model relies heavily on USI to distinguish between phishing and legitimate websites. However, when USI is removed, the remaining predictors generally have higher mean decrease in accuracy scores, suggesting that the Random Forest relies more heavily on these predictors to make its predictions. These results are consistent with our earlier exploratory analysis, which demonstrated the strong predictive ability of USI. Let us evaluate their performance on the test set and compare their ROC curves to compare their True Positive Rate (TPR).
 
 ## Test-Set Evaluation & Confusion Matrix
 
@@ -823,10 +823,10 @@ rocRf <- bind_rows(
 
 rocDf <- bind_rows(rocDf, rocRf)
 
-figRoc <- ggplot(rocDf, aes(fpr, tpr, colour = model)) +
+figRoc <- ggplot(rocRf, aes(fpr, tpr, colour = model)) +
   geom_line(linewidth = 0.8) +
   geom_abline(linetype = "dashed", colour = "grey60") +
-  coord_cartesian(xlim = c(0, 0.02), ylim = c(0.90, 1)) +
+  coord_cartesian(xlim = c(0, 0.02), ylim = c(0.98, 1)) +
   scale_x_continuous(labels = percent) +
   scale_y_continuous(labels = percent) +
   labs(x = "False positive rate (legitimate flagged)",
@@ -837,7 +837,7 @@ figRoc <- ggplot(rocDf, aes(fpr, tpr, colour = model)) +
 figRoc
 ```
 
-Based on the ROC curves, we can observe that the Random Forest achieves better classification performance compared to our previously trained models, such as Naïve Bayes. Both Random Forest models achieve a true positive rate of 100%, based on the confusion matrix, while maintaining a false positive rate of 0%, which indicates that all phishing websites were correctly identified without incorrectly flagging any legitimate websites. Moreover, the overlapping ROC curves suggest that removing USI does not negatively impact the model's ability to distinguish between the two classes within this dataset. However, as observed in the variable importance analysis, removing USI changes the relative importance of the remaining predictors.
+Based on the ROC curves, we can observe that the Random Forest with all features achieves slightly better classification performance than without USI Both Random Forest models achieve a true positive rate of 100%, based on the confusion matrix, while maintaining a false positive rate of 0%, which indicates that all phishing websites were correctly identified without incorrectly flagging any legitimate websites. When experimenting with different numbers of trees, we observed minimal differences in classification performance, with both models achieving accuracy above 99%. At approximately 500 trees and above, all five evaluation metrics began converging toward 1, demonstrating that further increasing the number of trees provides little improvement in classification performance. Moreover, the overlapping ROC curves suggest that removing USI does not negatively impact the model's ability to distinguish between the two classes within this dataset. However, as observed in the variable importance analysis, removing USI changes the relative importance of the remaining predictors.
 
 # Neural Network
 
@@ -851,7 +851,7 @@ set.seed(seed)
 # Train on all 50 predictors, including URLSimilarityIndex
 timeNnAll <- system.time({
   nnAll <- nnet(class ~ ., data = trainStd[, c(featureSets$all, "class")],
-                size = 10, maxit = 100, trace = FALSE)
+                size = 10, maxit = 100, trace = FALSE)  # Size was agreed upon team
 })["elapsed"]
 
 # Train on 49 predictors, excluding URLSimilarityIndex
@@ -925,10 +925,10 @@ rocNn <- bind_rows(
 rocDf <- bind_rows(rocDf, rocNn)
 
 # Rebuild figRoc with all models
-figRoc <- ggplot(rocDf, aes(fpr, tpr, colour = model)) +
+figRoc <- ggplot(rocNn, aes(fpr, tpr, colour = model)) +
   geom_line(linewidth = 0.8) +
   geom_abline(linetype = "dashed", colour = "grey60") +
-  coord_cartesian(xlim = c(0, 0.02), ylim = c(0.90, 1)) +
+  coord_cartesian(xlim = c(0, 0.02), ylim = c(0.97, 1)) +
   scale_x_continuous(labels = percent) +
   scale_y_continuous(labels = percent) +
   labs(x = "False positive rate (legitimate flagged)",
