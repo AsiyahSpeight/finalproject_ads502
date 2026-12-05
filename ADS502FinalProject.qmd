@@ -832,7 +832,7 @@ figRoc <- ggplot(rocRf, aes(fpr, tpr, colour = model)) +
   labs(x = "False positive rate (legitimate flagged)",
        y = "True positive rate (phishing caught)", colour = NULL,
        title = "ROC curves, zoomed to the top-left corner",
-       subtitle = "Axes show only 0-2% false positives and 90-100% true positives") +
+       subtitle = "Axes show only 0-2% false positives and 98-100% true positives") +
   theme(legend.position = "right")
 figRoc
 ```
@@ -934,7 +934,7 @@ figRoc <- ggplot(rocNn, aes(fpr, tpr, colour = model)) +
   labs(x = "False positive rate (legitimate flagged)",
        y = "True positive rate (phishing caught)", colour = NULL,
        title = "ROC curves, zoomed to the top-left corner",
-       subtitle = "Axes show only 0-2% false positives and 90-100% true positives") +
+       subtitle = "Axes show only 0-2% false positives and 97-100% true positives") +
   theme(legend.position = "right")
 
 figRoc
