@@ -808,7 +808,7 @@ resultsRf |>
 
 Based on the test-set evaluation and confusion matrix, we can observe that the Random Forest achieves perfect classification accuracy, with accuracy, F1, and ROC-AUC scores of 1. Additionally, the confusion matrix shows zero false positives and zero false negatives, indicating that all phishing and legitimate websites in the test set were correctly classified. Although removing USI allows us to investigate its influence on classification performance, it does not rule out the possibility of other sources of target leakage within the dataset. Further investigation would be necessary to determine whether other predictors or characteristics of the dataset contribute to the unusually high classification performance.
 
-## How do both Random Forest Models Compare to Our Pipelined Models?
+## Compare both Random Forest Models
 
 ```{r}
 rocRf <- bind_rows(
