@@ -773,14 +773,14 @@ impAll <- importance(rfAll, type = 1) |>
 impAll |>
   slice_head(n = 10) |>
   mutate(meanDecreaseAcc = round(meanDecreaseAcc, 2)) |>
-  kable(caption = "Top 10 predictors by permutation importance (Random Forest without USI)")
+  kable(caption = "Top 10 predictors by permutation importance (Random Forest with USI)")
 
 figRfImp <- impAll |>
   slice_head(n = 12) |>
   ggplot(aes(x = meanDecreaseAcc, y = fct_reorder(feature, meanDecreaseAcc))) +
   geom_col(fill = "#4C78A8") +
   labs(x = "Mean Decrease in Accuracy", y = NULL,
-       title = "Strongest predictors in the Random Forest (without USI)")
+       title = "Strongest predictors in the Random Forest (with USI)")
 figRfImp  
 ```
 
