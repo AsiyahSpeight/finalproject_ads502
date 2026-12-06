@@ -1,7 +1,10 @@
 ---
 title: "Detecting Phishing Websites From URL and Webpage Features"
 subtitle: "ADS 502 Final Project, Team 4"
-author: "Asiyah Speight"
+author:
+  - Elbron Jackob
+  - Asiyah R. Speight
+  - Robert Hawes
 date: today
 
 format:
@@ -41,6 +44,10 @@ library(caret)      # stratified partitioning, linear-dependency checks
 library(pROC)       # univariate ROC-AUC screening
 library(glmnet)     # penalized (lasso) logistic regression
 library(e1071)      # naiveBayes()
+library(C50)        # C5.0 decision tree
+library(rpart)      # CART decision tree
+library(rpart.plot) # CART tree diagrams
+library(FNN)        # fast nearest-neighbor search for k-NN
 library(knitr)      # kable() tables in the rendered PDF
 
 # ---- Global settings (camelCase names throughout) ----
@@ -704,9 +711,305 @@ dropNb <- (acc[4] - acc[5]) * 100
 - **Leakage.** Removing `URLSimilarityIndex` lowered accuracy by only `r round(dropLr, 2)` percentage points for logistic regression and `r round(dropNb, 2)` for naïve Bayes. This is consistent with the EDA: page-size and link-count features separate the classes almost as well on their own, so the near-perfect accuracy reflects how the two classes were collected, not only one leaky feature.
 - **Error types.** Both models almost never flag a legitimate URL; their errors are mostly missed phishing URLs (false negatives), which matters most for the recommendation in the Discussion.
 
-# C5.0, CART, and k-Nearest Neighbors (Robert)
+# C5.0 Decision Tree
 
-*Robert's code and write-up go here.*
+C5.0 grows a tree by repeatedly choosing the split with the largest information gain ratio, then prunes branches whose pessimistic error estimate (confidence factor CF = 0.25, the default) does not justify keeping them (Larose & Larose, 2019). Each split depends only on the ordering of a predictor's values, so trees need no scaling or transformation and are fit to the untransformed training sample. We fit a single tree (`trials = 1`): boosting would turn C5.0 into an ensemble, and the random forest already represents that approach.
+
+```{r c50-fit}
+fitC50 <- function(features) {
+  C5.0(x       = as.data.frame(trainSample[, features]),  # C50 expects a plain data frame
+       y       = trainSample$class,
+       trials  = 1,                                       # single tree, no boosting
+       control = C5.0Control(seed = seed))                # defaults: CF = 0.25, minCases = 2
+}
+
+timeC50All <- system.time(c50All <- fitC50(featureSets$all))["elapsed"]
+timeC50Nou <- system.time(c50Nou <- fitC50(featureSets$noUsi))["elapsed"]
+
+# type = "prob" returns each leaf's class probabilities; keep P(phishing)
+predC50 <- function(model, features) {
+  predict(model, as.data.frame(test[, features]), type = "prob")[, "phishing"]
+}
+predTimeC50All <- system.time(probC50All <- predC50(c50All, featureSets$all))["elapsed"]
+predTimeC50Nou <- system.time(probC50Nou <- predC50(c50Nou, featureSets$noUsi))["elapsed"]
+```
+
+## Tree Structure
+
+```{r c50-tree}
+c(withUsi = c50All$size, withoutUsi = c50Nou$size)   # number of leaves
+
+# Print the top of a tree from C5.0's own text output
+showC50Tree <- function(model, nLines = 20) {
+  out   <- capture.output(summary(model))
+  start <- grep("^Decision tree:", out)[1]
+  stop  <- grep("^Evaluation on training data", out)[1] - 1
+  if (is.na(stop)) stop <- length(out)
+  cat(out[start:min(start + nLines, stop)], sep = "\n")
+}
+
+showC50Tree(c50All, 40)   # with URLSimilarityIndex: expected to be very small
+showC50Tree(c50Nou, 30)   # without: first 30 lines of a larger tree
+
+# Attribute usage: share of training cases whose classification passes through a
+# split on each predictor. The root split is used by 100% of cases.
+c50Usage <- function(model) {
+  u <- C5imp(model, metric = "usage")
+  tibble(feature = rownames(u), usage = u$Overall) |> filter(usage > 0)
+}
+c50UsageNou <- c50Usage(c50Nou)
+
+c50UsageNou |>
+  slice_head(n = 8) |>
+  kable(caption = "C5.0 attribute usage (%), model without URLSimilarityIndex")
+```
+
+# CART Decision Tree
+
+CART (classification and regression trees) grows a binary tree by choosing at each node the split that most reduces Gini impurity, then prunes by cost complexity: each additional leaf must reduce error by more than the complexity parameter cp (Breiman et al., 1984). We grow the tree fully (cp = 0, with rpart's defaults of at least 20 records to attempt a split and 7 per leaf), use rpart's built-in 10-fold cross-validation to estimate the error of every pruned subtree, and keep the smallest subtree whose cross-validated error is within one standard error of the minimum, the same one-standard-error rule used for the lasso. Because every predictor is numeric, C5.0 and CART both make only binary splits here; they differ in the splitting criterion (gain ratio vs. Gini) and in how they prune (a pessimistic error estimate vs. cross-validation).
+
+```{r cart-fit}
+fitCart <- function(features) {
+  set.seed(seed)                                  # reproducible CV folds inside rpart
+  full <- rpart(class ~ ., data = trainSample[, c(features, "class")],
+                method  = "class",
+                control = rpart.control(cp = 0, xval = 10))   # grow fully; 10-fold CV
+  cpTab <- full$cptable                           # rows ordered smallest -> largest tree
+
+  # One-standard-error rule: smallest tree with xerror <= min(xerror) + its SE
+  best <- which.min(cpTab[, "xerror"])
+  pick <- which(cpTab[, "xerror"] <= cpTab[best, "xerror"] + cpTab[best, "xstd"])[1]
+  prune(full, cp = cpTab[pick, "CP"])
+}
+
+timeCartAll <- system.time(cartAll <- fitCart(featureSets$all))["elapsed"]
+timeCartNou <- system.time(cartNou <- fitCart(featureSets$noUsi))["elapsed"]
+
+predCart <- function(model) predict(model, test, type = "prob")[, "phishing"]
+predTimeCartAll <- system.time(probCartAll <- predCart(cartAll))["elapsed"]
+predTimeCartNou <- system.time(probCartNou <- predCart(cartNou))["elapsed"]
+
+nLeaves <- function(model) sum(model$frame$var == "<leaf>")
+c(withUsi = nLeaves(cartAll), withoutUsi = nLeaves(cartNou))   # leaves after pruning
+```
+
+## Tree Diagrams
+
+Each node shows the predicted class, the probability of phishing, and the percentage of training records that reach it. The full tree without `URLSimilarityIndex` is too large to read at page width, so it is followed by a display of its first three levels: the same fitted splits, with deeper branches collapsed into the node where they begin. All reported statistics refer to the full tree.
+
+```{r cart-plot-all, fig.height=3}
+rpart.plot(cartAll, type = 2, extra = 106, box.palette = "BuRd", roundint = FALSE,
+           main = "CART tree with URLSimilarityIndex")
+```
+
+```{r cart-plot-nou, fig.height=6.5}
+rpart.plot(cartNou, type = 2, extra = 106, box.palette = "BuRd", roundint = FALSE,
+           tweak = 1.1, main = "CART tree without URLSimilarityIndex")
+```
+
+```{r cart-plot-nou-top, fig.height=4.5}
+# Display only. rpart numbers nodes so that node n has children 2n and 2n + 1,
+# so a node's depth (root = 0) is the number of times n can be halved before
+# reaching 1. Depth is counted with integer division because floor(log2(n)) can
+# round down at exact powers of two on some R builds (e.g., log2(8) = 2.999...).
+# Snipping the internal nodes at depth 3 keeps the first three levels of splits
+# exactly as fitted and turns those nodes into leaves showing their own class shares.
+nodeDepthOf <- function(ids) {
+  vapply(ids, function(n) { d <- 0L; while (n > 1) { n <- n %/% 2; d <- d + 1L }; d },
+         integer(1))
+}
+nodeIds   <- as.numeric(rownames(cartNou$frame))
+toss      <- nodeIds[nodeDepthOf(nodeIds) == 3 & cartNou$frame$var != "<leaf>"]
+cartNouTop <- if (length(toss)) snip.rpart(cartNou, toss = toss) else cartNou
+
+# Fail loudly if the display tree is deeper than three levels of splits
+stopifnot(max(nodeDepthOf(as.numeric(rownames(cartNouTop$frame)))) <= 3)
+
+rpart.plot(cartNouTop, type = 2, extra = 106, box.palette = "BuRd", roundint = FALSE,
+           main = "CART tree without URLSimilarityIndex: first three levels")
+```
+
+```{r cart-importance}
+# rpart importance sums each predictor's impurity reduction as a primary or
+# surrogate split, scaled here so the top predictor = 100
+tibble(feature    = names(cartNou$variable.importance),
+       importance = cartNou$variable.importance) |>
+  mutate(importance = round(100 * importance / max(importance), 1)) |>
+  slice_head(n = 8) |>
+  kable(caption = "CART variable importance, model without URLSimilarityIndex")
+```
+
+# k-Nearest Neighbors
+
+k-NN classifies a URL by majority vote among the k training URLs closest to it in Euclidean distance (Larose & Larose, 2019). Distance sums squared differences across predictors, so predictors must share a common scale; otherwise `LineOfCode` (maximum above 440,000) would swamp binary flags such as `IsHTTPS`. The EDA also showed extreme right skew, and under plain z-scores the largest values still sit as far as `r round(max(sapply(trainStd[, featureSets$all], max)))` standard deviations above the mean (`r names(which.max(sapply(trainStd[, featureSets$all], max)))`), where they dominate distances. We therefore compare two scalings by cross-validation: z-scores (the `trainStd` data built for logistic regression) and log(1 + x) followed by z-scores. Both use training-sample statistics only.
+
+The number of neighbors k is chosen by 10-fold cross-validation over odd values from 3 to 25. Odd values prevent tied votes; k = 1 is excluded because it yields only 0/1 probabilities, which give no usable ROC curve, and is the setting most sensitive to noise. For the better scaling we apply the one-standard-error rule, choosing the largest k (the smoothest decision boundary) whose cross-validated accuracy is within one standard error of the best.
+
+k-NN has no training step: it stores the training data and compares each new URL with every stored record, so its prediction cost grows in proportion to the size of the training set. This is the main reason all models were trained on a 30,001-record sample.
+
+```{r knn-scale}
+# log(1 + x), then z-scores from the log-transformed training sample.
+# trainLog/testLog were created in the Naive Bayes section.
+scalerLog   <- preProcess(trainLog[, featureSets$all], method = c("center", "scale"))
+trainLogStd <- predict(scalerLog, trainLog)
+testLogStd  <- predict(scalerLog, testLog)
+
+knnInputs <- list(zScore = list(train = trainStd,    test = testStd),
+                  logZ   = list(train = trainLogStd, test = testLogStd))
+```
+
+```{r knn-cv}
+kGrid <- c(3, 5, 7, 9, 11, 15, 21, 25)
+
+set.seed(seed)
+knnFolds <- createFolds(trainSample$class, k = 10)   # stratified held-out folds
+
+# Cross-validated accuracy for every k in the grid. Neighbors are found once per
+# fold for the largest k; each smaller k reuses the first k of those neighbors.
+cvKnn <- function(x, y, folds, kGrid) {
+  isPhish <- as.integer(y == "phishing")
+  accByFold <- sapply(folds, function(holdout) {
+    nn  <- get.knnx(x[-holdout, , drop = FALSE], x[holdout, , drop = FALSE],
+                    k = max(kGrid))$nn.index
+    nbr <- matrix(isPhish[-holdout][nn], nrow = nrow(nn))   # neighbor labels (0/1)
+    sapply(kGrid, function(k) {
+      predPhish <- rowMeans(nbr[, 1:k, drop = FALSE]) >= 0.5
+      mean(predPhish == (isPhish[holdout] == 1))
+    })
+  })                                                      # rows = k, columns = folds
+  tibble(k          = kGrid,
+         cvAccuracy = rowMeans(accByFold),
+         se         = apply(accByFold, 1, sd) / sqrt(length(folds)))
+}
+
+# Both scalings for one feature set
+cvBothScalings <- function(set) {
+  bind_rows(lapply(names(knnInputs), function(s) {
+    x <- as.matrix(knnInputs[[s]]$train[, featureSets[[set]]])
+    cvKnn(x, trainSample$class, knnFolds, kGrid) |>
+      mutate(featureSet = set, scaling = s, .before = 1)
+  }))
+}
+
+timeKnnCvAll <- system.time(cvAll <- cvBothScalings("all"))["elapsed"]
+timeKnnCvNou <- system.time(cvNou <- cvBothScalings("noUsi"))["elapsed"]
+knnCv <- bind_rows(cvAll, cvNou)
+
+# For each feature set: keep the scaling with the higher best CV accuracy, then
+# apply the one-standard-error rule to choose k within that scaling
+knnChoice <- knnCv |>
+  group_by(featureSet, scaling) |>
+  summarise(k       = max(k[cvAccuracy >= max(cvAccuracy) - se[which.max(cvAccuracy)]]),
+            bestAcc = max(cvAccuracy),
+            .groups = "drop") |>
+  group_by(featureSet) |>
+  slice_max(bestAcc, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+knnCv |>
+  mutate(column = paste(featureSet, scaling, sep = ", "),
+         cvAccuracy = round(cvAccuracy, 4)) |>
+  select(k, column, cvAccuracy) |>
+  pivot_wider(names_from = column, values_from = cvAccuracy) |>
+  kable(caption = "10-fold cross-validated accuracy of k-NN by feature set and scaling")
+
+knnChoice |>
+  mutate(bestAcc = round(bestAcc, 4)) |>
+  kable(caption = "Selected scaling and k (one-standard-error rule)")
+```
+
+```{r knn-cv-plot, fig.height=3.5}
+ggplot(knnCv, aes(k, cvAccuracy, colour = scaling)) +
+  geom_line() +
+  geom_point() +
+  geom_errorbar(aes(ymin = cvAccuracy - se, ymax = cvAccuracy + se), width = 0.6) +
+  facet_wrap(~ featureSet, labeller = as_labeller(c(all   = "All 50 predictors",
+                                                    noUsi = "Without URLSimilarityIndex"))) +
+  scale_y_continuous(labels = percent_format(accuracy = 0.01)) +
+  scale_colour_manual(values = c(zScore = "grey50", logZ = "#E45756"),
+                      labels = c(zScore = "z-score", logZ = "log(1 + x), then z-score")) +
+  labs(x = "Number of neighbors (k)", y = "CV accuracy (± 1 SE)", colour = NULL,
+       title = "k-NN cross-validation: scaling choice and number of neighbors") +
+  theme(legend.position = "bottom")
+```
+
+```{r knn-fit}
+# P(phishing) = share of the k nearest training URLs that are phishing.
+# k is odd, so a probability of exactly 0.5 cannot occur.
+predictKnn <- function(set) {
+  choice <- knnChoice[knnChoice$featureSet == set, ]
+  inputs <- knnInputs[[choice$scaling]]
+  nn <- get.knnx(as.matrix(inputs$train[, featureSets[[set]]]),
+                 as.matrix(inputs$test[,  featureSets[[set]]]),
+                 k = choice$k)$nn.index
+  isPhish <- as.integer(trainSample$class == "phishing")
+  rowMeans(matrix(isPhish[nn], nrow = nrow(nn)))
+}
+
+predTimeKnnAll <- system.time(probKnnAll <- predictKnn("all"))["elapsed"]
+predTimeKnnNou <- system.time(probKnnNou <- predictKnn("noUsi"))["elapsed"]
+```
+
+## Test-Set Evaluation: C5.0, CART, and k-NN
+
+```{r evaluate-trees-knn}
+resultsTreeKnn <- bind_rows(
+  evaluate(test$class, probC50All,  "C5.0 decision tree, all features"),
+  evaluate(test$class, probC50Nou,  "C5.0 decision tree, without USI"),
+  evaluate(test$class, probCartAll, "CART decision tree, all features"),
+  evaluate(test$class, probCartNou, "CART decision tree, without USI"),
+  evaluate(test$class, probKnnAll,  "k-nearest neighbors, all features"),
+  evaluate(test$class, probKnnNou,  "k-nearest neighbors, without USI")
+) |>
+  # k-NN has no fitting step; its "training" time is the cross-validation used
+  # to choose the scaling and k, comparable to the CV inside rpart and cv.glmnet
+  mutate(trainSeconds   = c(timeC50All, timeC50Nou, timeCartAll, timeCartNou,
+                            timeKnnCvAll, timeKnnCvNou),
+         predictSeconds = c(predTimeC50All, predTimeC50Nou, predTimeCartAll,
+                            predTimeCartNou, predTimeKnnAll, predTimeKnnNou))
+
+resultsTreeKnn |>
+  select(Model = model, Acc = accuracy, Sens = sensitivity, Spec = specificity,
+         Prec = precision, F1, AUC = rocAuc) |>
+  mutate(across(where(is.numeric), ~ round(.x, 4))) |>
+  kable(caption = paste("Test-set performance (n = 47,159; positive class = phishing).",
+                        "Acc = accuracy; Sens = sensitivity; Spec = specificity;",
+                        "Prec = precision."))
+
+resultsTreeKnn |>
+  select(model, TP, FN, FP, TN, trainSeconds, predictSeconds) |>
+  mutate(across(ends_with("Seconds"), ~ round(.x, 1))) |>
+  kable(caption = paste("Confusion-matrix counts (FN = phishing missed,",
+                        "FP = legitimate flagged) and run times in seconds"))
+```
+
+### Summary of Findings
+
+```{r findings-trees-knn}
+accTk  <- resultsTreeKnn$accuracy             # rows in the order evaluated above
+sensTk <- resultsTreeKnn$sensitivity
+kAll   <- knnChoice$k[knnChoice$featureSet == "all"]
+kNou   <- knnChoice$k[knnChoice$featureSet == "noUsi"]
+scaleLabel <- c(zScore = "plain z-scores", logZ = "log(1 + x) followed by z-scores")
+scaleAll <- scaleLabel[knnChoice$scaling[knnChoice$featureSet == "all"]]
+scaleNou <- scaleLabel[knnChoice$scaling[knnChoice$featureSet == "noUsi"]]
+c50Root  <- c50UsageNou$feature[1]                       # used by 100% of cases
+cartRoot <- as.character(cartNou$frame$var[1])            # first split of the tree
+sizeRatio <- nrow(train) / nrow(trainSample)              # full training set vs sample
+
+# One phrase when both feature sets chose the same scaling and k; two otherwise
+knnSelText <- if (scaleAll == scaleNou && kAll == kNou) {
+  sprintf("%s with k = %d for both feature sets", scaleAll, kAll)
+} else {
+  sprintf("%s with k = %d for all features and %s with k = %d without `URLSimilarityIndex`",
+          scaleAll, kAll, scaleNou, kNou)
+}
+```
+
+- **C5.0.** With all features the tree has `r c50All$size` leaves and reaches `r percent(accTk[1], accuracy = 0.01)` accuracy; without `URLSimilarityIndex` it grows to `r c50Nou$size` leaves, splits first on `r c50Root`, and reaches `r percent(accTk[2], accuracy = 0.01)`.
+- **CART.** The one-standard-error rule pruned the trees to `r nLeaves(cartAll)` leaves with all features and `r nLeaves(cartNou)` without `URLSimilarityIndex`, whose first split is on `r cartRoot`. Accuracy was `r percent(accTk[3], accuracy = 0.01)` and `r percent(accTk[4], accuracy = 0.01)`.
+- **k-NN.** Cross-validation selected `r knnSelText`, giving `r percent(accTk[5], accuracy = 0.01)` and `r percent(accTk[6], accuracy = 0.01)` accuracy. Predicting the test set took `r round(predTimeKnnNou)` seconds against the `r format(nrow(trainSample), big.mark = ",")`-record sample; the full training set is `r round(sizeRatio, 1)` times larger, and prediction time grows in proportion.
+- **Leakage.** Removing `URLSimilarityIndex` lowered accuracy by `r round((accTk[1] - accTk[2]) * 100, 2)` percentage points for C5.0, `r round((accTk[3] - accTk[4]) * 100, 2)` for CART, and `r round((accTk[5] - accTk[6]) * 100, 2)` for k-NN; sensitivity without it ranged from `r percent(min(sensTk[c(2, 4, 6)]), accuracy = 0.01)` to `r percent(max(sensTk[c(2, 4, 6)]), accuracy = 0.01)`.
 
 # Random Forest and Neural Network (Elbron)
 
@@ -718,9 +1021,13 @@ dropNb <- (acc[4] - acc[5]) * 100
 
 # References
 
+Breiman, L., Friedman, J. H., Olshen, R. A., & Stone, C. J. (1984). *Classification and regression trees*. Wadsworth.
+
 Hastie, T., Tibshirani, R., & Friedman, J. (2009). *The elements of statistical learning* (2nd ed.). Springer.
 
 Hosmer, D. W., Lemeshow, S., & Sturdivant, R. X. (2013). *Applied logistic regression* (3rd ed.). Wiley.
+
+Larose, C. D., & Larose, D. T. (2019). *Data science using Python and R*. Wiley.
 
 Prasad, A., & Chandra, S. (2024a). *PhiUSIIL phishing URL (website)* \[Data set\]. UCI Machine Learning Repository. https://archive.ics.uci.edu/dataset/967
 
@@ -731,7 +1038,8 @@ Prasad, A., & Chandra, S. (2024b). PhiUSIIL: A diverse security profile empowere
 ```{r session}
 # R version and the version of every package used (cleaner than sessionInfo())
 pkgs <- c("readr", "dplyr", "tidyr", "forcats", "ggplot2", "scales", "patchwork",
-          "caret", "pROC", "glmnet", "e1071", "knitr")
+          "caret", "pROC", "glmnet", "e1071", "C50", "rpart", "rpart.plot",
+          "FNN", "knitr")
 
 cat(R.version.string, "\n")
 data.frame(Package = pkgs,
